@@ -256,10 +256,17 @@ var KATALOG=[], STEPS=[], state=null, MAIL='';
    Liste geteilt. n. z. zaehlt nicht. */
 var PKT={schritt:2,ready:10,durchlauf:50,meld:25};
 
+/* Arbeitszeit mit Uhrzeit (Bericht): beginn = Start des ersten Punkt-Timers (Epoch-ms, wird nie
+   neu gesetzt; 0 = nicht erfasst), ende = letzter Timer-Stopp, pausen/luecken = [von, bis]-Paare. */
 function leer(){return {items:{},hist:[],zeit:{},aktiv:null,seit:null,pausiert:0,pauseSeit:null,pauseSum:0,
-  step:0,view:0,meld:{},mailOffen:null,ts:0,kw:String(W.kw),datum:isoDatum(HEUTE),bearb:'',bem:'',woche:KEY};}
+  step:0,view:0,meld:{},mailOffen:null,ts:0,kw:String(W.kw),datum:isoDatum(HEUTE),bearb:'',bem:'',woche:KEY,
+  beginn:null,ende:null,pausen:[],luecken:[]};}
+/* Nur gueltige Intervalle (Zahlen im Bereich 2020-2100, von <= bis); Fremdwerte werden verworfen. */
+function zpOk(v){return typeof v==='number'&&v>1577836800000&&v<4102444800000;}
+function paare(a){return (Array.isArray(a)?a:[]).filter(function(x){return Array.isArray(x)&&x.length===2&&zpOk(x[0])&&zpOk(x[1])&&x[0]<=x[1];});}
 function laden(){var r=null;try{r=JSON.parse(LS.getItem(KEY)||'null');}catch(e){}
   if(!r||!r.items)return leer();
+  var ohneBeginn=(r.beginn===undefined);
   var l=leer();for(var k in l){if(r[k]===undefined||r[k]===null){if(k!=='aktiv'&&k!=='seit'&&k!=='pauseSeit')r[k]=l[k];}}
   if(!r.zeit)r.zeit={};if(!r.meld||typeof r.meld!=='object')r.meld={};
   if(typeof r.view!=='number'||r.view<0||r.view>4)r.view=0;
@@ -267,6 +274,10 @@ function laden(){var r=null;try{r=JSON.parse(LS.getItem(KEY)||'null');}catch(e){
   if(r.lauf&&r.lauf.nr){r.aktiv=r.lauf.nr;r.seit=r.lauf.start;}
   delete r.lauf;
   if(r.aktiv===undefined)r.aktiv=null;if(r.seit===undefined)r.seit=null;
+  /* Altstand ohne Uhrzeit-Felder: lief bisher nur der erste Timer, ist dessen Start der Beginn */
+  if(ohneBeginn){var zeitDa=Object.keys(r.zeit).length||r.pausiert||r.pauseSum;
+    r.beginn=(!zeitDa&&r.aktiv&&r.seit)?r.seit:((zeitDa||r.aktiv)?0:null);}
+  r.pausen=paare(r.pausen);r.luecken=paare(r.luecken);
   return r;}
 function save(){state.ts=Date.now();try{LS.setItem(KEY,JSON.stringify(state));}catch(e){}}
 
@@ -310,17 +321,25 @@ function gesamtMs(){var t=0;for(var i=0;i<STEPS.length;i++)t+=zeitMs(STEPS[i].nr
 function fmt(ms){var s=Math.floor(ms/1000),h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
   var p=function(n){return (n<10?'0':'')+n;};return (h?h+':'+p(m):p(m))+':'+p(x);}
 function fmtM(ms){return (Math.round(ms/6000)/10).toLocaleString('de-DE',{minimumFractionDigits:1,maximumFractionDigits:1});}
-function stopTimer(){if(state.aktiv&&state.seit){state.zeit[state.aktiv]=zeitMs(state.aktiv);}
+function stopTimer(){if(state.aktiv&&state.seit){var t=Date.now();state.zeit[state.aktiv]=(state.zeit[state.aktiv]||0)+Math.max(0,t-state.seit);state.ende=t;}
   state.aktiv=null;state.seit=null;}
-function endePause(){if(state.pausiert&&state.pauseSeit)state.pauseSum+=(Date.now()-state.pauseSeit);
+function endePause(){if(state.pausiert&&state.pauseSeit){var t=Date.now();state.pauseSum+=(t-state.pauseSeit);state.pausen.push([state.pauseSeit,t]);}
   state.pausiert=0;state.pauseSeit=null;}
 function pauseMs(){return (state.pauseSum||0)+(state.pausiert&&state.pauseSeit?(Date.now()-state.pauseSeit):0);}
-function starte(i){state.step=i;state.aktiv=STEPS[i].nr;state.seit=Date.now();}
+/* Bei jedem NEUEN Start eines Punkt-Timers: Beginn einmalig setzen; lief seit dem letzten Stopp bzw.
+   Pausenende mindestens 1 min weder ein Punkt noch eine Pause, ist das eine Luecke. lief = ein anderer
+   Timer lief bis eben (er wird wie bisher ohne Zeitgutschrift ersetzt) - dann gibt es keine Luecke. */
+function zeitStart(t,lief){if(state.beginn==null)state.beginn=t;
+  if(lief){state.ende=t;return;}
+  var pe=state.pausen.length?state.pausen[state.pausen.length-1][1]:0,bis=Math.max(state.ende||0,pe);
+  if(bis&&t-bis>=60000)state.luecken.push([bis,t]);}
+function starte(i){var lief=!!(state.aktiv&&state.seit);state.step=i;state.aktiv=STEPS[i].nr;state.seit=Date.now();zeitStart(state.seit,lief);}
 /* Anker: ohne laufenden Timer und ohne Pause startet der aktuelle Punkt, wenn er offen ist,
    sonst der erste offene (Auto-Start beim Oeffnen, Muster Lagerliste). */
 function ankern(){
   if(state.step>=STEPS.length)state.step=0;
-  if(state.aktiv&&!STEPS.some(function(s){return s.nr===state.aktiv;})){state.aktiv=null;state.seit=null;}
+  /* verworfener Timer (Punkt gibt es nicht mehr): fuer die Uhrzeiten hier beendet, sonst entstuende eine Schein-Luecke */
+  if(state.aktiv&&!STEPS.some(function(s){return s.nr===state.aktiv;})){if(state.seit)state.ende=Date.now();state.aktiv=null;state.seit=null;}
   if(state.aktiv){var k=STEPS.findIndex(function(s){return s.nr===state.aktiv;});if(k>=0)state.step=k;return;}
   if(state.pausiert)return;
   var n=offen(state.step)?state.step:naechsterOffen(0);
@@ -336,7 +355,7 @@ function weiter(von){var n=naechsterOffen(von+1);
   save();render();}
 function togglePause(){
   if(!state.pausiert&&naechsterOffen(0)<0)return;
-  if(state.pausiert){endePause();var s=STEPS[state.step];if(st(s.nr)===0){state.aktiv=s.nr;state.seit=Date.now();}}
+  if(state.pausiert){endePause();var s=STEPS[state.step];if(st(s.nr)===0){state.aktiv=s.nr;state.seit=Date.now();zeitStart(state.seit);}}
   else{stopTimer();state.pausiert=1;state.pauseSeit=Date.now();}
   vib(20);save();render();}
 
@@ -393,12 +412,17 @@ function unterliste(i){var it=STEPS[i],u=it.u;if(!u||!u.length)return '';
 function listeSig(){var z={};for(var i=0;i<STEPS.length;i++){z[STEPS[i].nr]=Math.floor(zeitMs(STEPS[i].nr)/60000);}
   var s=JSON.stringify([state.items,z,state.kw,state.datum,state.bearb,state.bem,Math.floor(pauseMs()/60000)]);
   var h=5381;for(var i=0;i<s.length;i++)h=((h*33)^s.charCodeAt(i))>>>0;return 'v2-'+h.toString(16);}
+/* Uhrzeit-Zeilen getrennt signiert (meld.az): ein vor dem Rollout gesendeter Stand ohne meld.az bleibt
+   "gesendet", solange sich die bisherigen Berichtsdaten nicht aendern; ab dem naechsten Versand zaehlt
+   auch jede Aenderung der Uhrzeit-Zeilen. */
+function azSig(){var s=arbeitszeitZeilen().join('\n'),h=5381;for(var i=0;i<s.length;i++)h=((h*33)^s.charCodeAt(i))>>>0;return 'a1-'+h.toString(16);}
+function gesendet(){return !!state.meld.liste&&state.meld.liste===listeSig()&&(state.meld.az===undefined||state.meld.az===azSig());}
 function punkte(){
   var done=0,mitU=0,readyOk=0;
   for(var i=0;i<STEPS.length;i++){var s=STEPS[i];if(st(s.nr)===1)done++;
     if(s.u&&s.u.length){mitU++;if(subOffen(i)===0)readyOk++;}}
   var fertigAlle=komplett();
-  var geteilt=!!state.meld.liste&&state.meld.liste===listeSig();
+  var geteilt=gesendet();
   var rows=[
     {t:'Erledigte Punkte',sub:done+' von '+STEPS.length+' (\u00dcbersprungene z\u00e4hlen nicht)',p:done*PKT.schritt,max:STEPS.length*PKT.schritt},
     {t:'Ready-Mengen vollst\u00e4ndig',sub:readyOk+' von '+mitU+' Mengen-Bl\u00f6cken',p:readyOk*PKT.ready,max:mitU*PKT.ready},
@@ -469,7 +493,7 @@ function zeitUebersicht(){
    auch mit offenen Punkten (stehen im Bericht als "(offen)"). */
 function sendenAnsicht(){
   var off=0,offM=0;for(var i=0;i<STEPS.length;i++){if(st(STEPS[i].nr)===0)off++;offM+=subOffen(i);}
-  var geteilt=!!state.meld.liste&&state.meld.liste===listeSig();
+  var geteilt=gesendet();
   var h='<h3>Liste senden</h3>'+(state.mailOffen?'<div class="sendinfo frage">\u2709 Hast du die E-Mail abgeschickt?'+
     '<div class="fragebtn"><button class="report" onclick="mailBestaetigt(true)">\u2713 Ja, abgeschickt</button><button class="report z" onclick="mailBestaetigt(false)">Nein</button></div></div>':'')+
     '<div class="sendinfo">'+(MAIL?'\u201eSenden\u201c \u00f6ffnet dein E-Mail-Programm \u2013 Empf\u00e4nger '+esc(MAIL)+', Betreff und Text sind schon eingetragen, dort nur noch auf Senden tippen.'
@@ -565,6 +589,26 @@ function reset(){if(!confirm('Alle Haken, Zeiten, Felder und Bemerkungen dieser 
   document.getElementById('bem').value='';
   pktAlt=null;ankern();springTop=true;render();}
 
+/* Uhrzeiten fuer den Bericht (lokale Geraetezeit): drei eigene Zeilen direkt nach der Zeile
+   "ZEIT-PROTOKOLL: Gesamt ..." - die bisherigen Zeilen bleiben unveraendert (bestehende Einleser).
+     Arbeitszeit: Beginn <JJJJ-MM-TT HH:MM|offen|nicht erfasst> . Ende <JJJJ-MM-TT HH:MM|offen>
+     Pausen mit Uhrzeit (<n>): <keine|von-bis, ...>   Luecken ohne Timer (<n>): <keine|von-bis, ...>
+   von/bis = HH:MM am Tag des Beginns, sonst JJJJ-MM-TT HH:MM; laufende Pause: von-offen. */
+function arbeitszeitZeilen(){
+  var zw=function(n){return (n<10?'0':'')+n;};
+  var tag=function(ms){var d=new Date(ms);return d.getFullYear()+'-'+zw(d.getMonth()+1)+'-'+zw(d.getDate());};
+  var uhr=function(ms){var d=new Date(ms);return zw(d.getHours())+':'+zw(d.getMinutes());};
+  var tag0=state.beginn?tag(state.beginn):'';
+  var zp=function(ms){return (tag(ms)===tag0?'':tag(ms)+' ')+uhr(ms);};
+  var liste=function(l){return l.length?l.join(', '):'keine';};  /* immer vollstaendig (keine Kappung) */
+  var p=state.pausen.map(function(x){return zp(x[0])+'\u2013'+zp(x[1]);});
+  if(state.pausiert&&state.pauseSeit)p.push(zp(state.pauseSeit)+'\u2013offen');
+  var l=state.luecken.map(function(x){return zp(x[0])+'\u2013'+zp(x[1]);});
+  return ['Arbeitszeit: Beginn '+(state.beginn?tag(state.beginn)+' '+uhr(state.beginn):(state.beginn===0?'nicht erfasst':'offen'))+
+          ' \u00b7 Ende '+((state.aktiv||!state.ende)?'offen':tag(state.ende)+' '+uhr(state.ende)),
+          'Pausen mit Uhrzeit ('+p.length+'): '+liste(p),
+          'L\u00fccken ohne Timer ('+l.length+'): '+liste(l)];}
+
 /* ---- Bericht (Status + Zeit-Protokoll) ---- */
 function bericht(){
   var z=[(document.getElementById('titel').textContent||'Checkliste')+' \u2013 KW '+(state.kw||W.kw)+' / '+W.jahr,
@@ -578,6 +622,7 @@ function bericht(){
   z.push('');
   z.push('ZEIT-PROTOKOLL: Gesamt '+fmtM(gesamtMs())+' min \u00b7 Pausen '+fmtM(pauseMs())+' min (nicht enthalten)'+
          (state.aktiv?'   (Timer '+state.aktiv+' l\u00e4uft noch)':''));
+  z=z.concat(arbeitszeitZeilen());
   var offenM=0;for(var q=0;q<STEPS.length;q++)offenM+=subOffen(q);
   z.push('Punkte: '+punkte().sum+' / '+punkte().max+(komplett()?'   (Durchlauf komplett)':'   (Durchlauf NICHT komplett'+(offenM?', '+offenM+' Mengen offen':'')+')'));
   z.push('');z.push('Bemerkungen / offene Punkte:');z.push(state.bem?state.bem:'\u2013');
@@ -599,11 +644,12 @@ function kopiere(txt){
   if(navigator.clipboard){return navigator.clipboard.writeText(txt).then(function(){alert('In die Zwischenablage kopiert \u2013 in Mail/Chat einf\u00fcgen. Erst der Versand ist der Nachweis.');return 'kopiert';},
     function(){alert(txt);return 'kopiert';});}
   alert(txt);return Promise.resolve('kopiert');}
-function teilen(alt){var sig=listeSig();
+function teilen(alt){var sig=listeSig(),az=azSig();
   teileText(document.getElementById('titel').textContent+' \u2013 KW '+(state.kw||W.kw)+' / '+W.jahr,bericht(),alt).then(function(r){
-    if(r==='geteilt'){state.meld.liste=sig;state.mailOffen=null;save();render();}
-    else if(r==='mail'){state.mailOffen=sig;state.view=4;springTop=true;save();render();}});}
-function mailBestaetigt(ja){var o=state.mailOffen;state.mailOffen=null;if(ja&&o)state.meld.liste=o;save();render();}
+    if(r==='geteilt'){state.meld.liste=sig;state.meld.az=az;state.mailOffen=null;save();render();}
+    else if(r==='mail'){state.mailOffen={s:sig,az:az};state.view=4;springTop=true;save();render();}});}
+function mailBestaetigt(ja){var o=state.mailOffen;state.mailOffen=null;
+  if(ja&&o){if(typeof o==='object'){state.meld.liste=o.s;state.meld.az=o.az;}else{state.meld.liste=o;delete state.meld.az;}}save();render();}
 
 /* Start, sobald der Katalog da ist (lokal sofort, im Repo nach der Entschluesselung) */
 function startApp(d){
@@ -634,10 +680,11 @@ function langeWeg(){
   if(weg<15*60000)return;
   var min=Math.round(weg/60000);
   if(confirm('Der Timer von '+state.aktiv+' lief '+min+' Minuten weiter, w\u00e4hrend die Liste nicht offen war.\n\nOK = diese Zeit als PAUSE werten (nicht dem Punkt anrechnen)\nAbbrechen = Zeit dem Punkt zurechnen')){
-    var bis=Math.max(state.seit,state.ts);
+    var bis=Math.max(state.seit,state.ts),jetzt=Date.now();
     state.zeit[state.aktiv]=(state.zeit[state.aktiv]||0)+Math.max(0,bis-state.seit);
-    state.pauseSum=(state.pauseSum||0)+(Date.now()-bis);
-    state.seit=Date.now();}
+    state.pauseSum=(state.pauseSum||0)+(jetzt-bis);
+    state.pausen.push([bis,jetzt]);
+    state.seit=jetzt;}
   save();}
 
 
